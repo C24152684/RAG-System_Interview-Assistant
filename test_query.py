@@ -19,7 +19,10 @@ try:
     print("✓ llama_index.llms.groq 載入成功")
     from llama_index.core.postprocessor import SentenceTransformerRerank
     print("✓ Reranker 載入成功")
-
+    from llama_index.core.retrievers import RecursiveRetriever
+    print("✓ Retriever 載入成功")
+    from llama_index.core.query_engine import RetrieverQueryEngine
+    print("✓ RetrieverQueryEngine 載入成功")
 except ImportError as e:
     print(f"❌ 載入失敗！錯誤訊息：{e}")
 except Exception as e:
@@ -69,12 +72,14 @@ def run_app():
     # 2. 配置 Redis 向量存儲 (確保使用 redis-stack 鏡像)
     # =========================
     print("2. 配置 Redis 向量存儲 (確保使用 redis-stack 鏡像)")
-    # 這裡注意：測試時 overwrite 務必設為 False，否則會清空你辛苦存進去的資料
+    # 定義 IndexSchema
     schema = IndexSchema.from_dict({
         "index": {"name": "resume_index", "prefix": "doc"},     # 資料存儲的前綴
         "fields": [
             {"name": "id", "type": "tag"},       # 文件的唯一識別碼
+            {"name": "category", "type": "tag"}, # 資料分類
             {"name": "doc_id", "type": "tag"},   # 文件組別 ID
+            {"name": "ref_doc_id", "type": "tag"}, # 用於 Parent-Child 關聯
             {"name": "text", "type": "text"},    # 原始文本內容
             {
                 "name": "vector",                # 向量欄位定義
@@ -88,13 +93,22 @@ def run_app():
         ]
     })
 
+    # 用 schema 初始化 RedisVectorStore
     vector_store = RedisVectorStore(
         schema=schema,
         redis_url="redis://localhost:6379",
-        overwrite=False                          # 如果索引已存在則覆蓋 (開發測試時建議開啟)
+        overwrite=False                          # overwrite 務必設為 False，否則會清空你辛苦存進去的資料
     )
 
-    storage_context = StorageContext.from_defaults(vector_store=vector_store)
+    storage_context = StorageContext.from_defaults(
+        persist_dir="./storage",
+        vector_store=vector_store
+    )
+
+    index = VectorStoreIndex.from_vector_store(
+        vector_store=vector_store,
+        storage_context=storage_context
+    )
 
     print("Done")
 
@@ -103,21 +117,30 @@ def run_app():
     # 3. 執行測試查詢
     # =========================
     print("3. 執行測試查詢")
-    # 從向量資料庫載入索引
-    index = VectorStoreIndex.from_vector_store(
-        vector_store=vector_store,
-        storage_context=storage_context
+    # 建立基礎 Retriever
+    # 增加 similarity_top_k 到 15，給 Reranker 更多選擇空間
+    base_retriever = index.as_retriever(similarity_top_k=15)
+
+    # 【進化 A】：建立 RecursiveRetriever，負責從小節點連結回父節點
+    recursive_retriever = RecursiveRetriever(
+        root_id="vector",                             # 第一個參數：起始 ID
+        retriever_dict={"vector": base_retriever},  # 第二個參數：Retriever 字典
+        verbose=True                                  # 其他選用參數
     )
+
+    # 【進化 B】：加入 Reranker 並設定門檻
+    # 如果 Reranker 之後分數還是太低，就觸發「不知道」邏輯
+    reranker = SentenceTransformerRerank(
+        model="BAAI/bge-reranker-base", 
+        top_n=5 # 增加給 LLM 的片段數量，Parent-Child 模式下上下文更重要
+    )
+
     # 建立 Query Engine
-    # query_engine = index.as_query_engine(
-    #     similarity_top_k=5, response_mode="compact"
-    # )
-    query_engine = index.as_query_engine(
-        similarity_top_k=10,                        # 先抓多一點 (10個)，交給 Reranker 篩選
-        node_postprocessors=[rerank_postprocessor], # 加入 Reranker
-        response_mode="refine",                     # 建議搭配 refine 模式處理長文論文
-        vector_store_query_mode="hybrid",           # 開啟混合模式
-        alpha=0.65                                   # 0.5 代表向量與關鍵字權重各半
+    query_engine = RetrieverQueryEngine.from_args(
+        retriever=recursive_retriever,
+        node_postprocessors=[reranker],
+        # 修改 response_mode 為 'compact'，這在保持人設口吻上通常比 'refine' 穩定
+        response_mode="compact" 
     )
 
     # 讀取外部 Prompt
@@ -133,22 +156,8 @@ def run_app():
     )
     qa_prompt_tmpl = PromptTemplate(qa_prompt_str)
 
-    # 3. 更新 Query Engine
+    # 更新 Query Engine
     query_engine.update_prompts({"response_synthesizer:text_qa_template": qa_prompt_tmpl})
-
-
-
-    # test_questions = [
-    #     "劉宸羽在工廠瑕疵檢測系統中改善了什麼指標？",
-    #     "他使用了哪些技術來開發 RAG 系統？"
-    # ]
-    # for q in test_questions:
-    #     print(f"\n提問：{q}")
-    #     response = query_engine.query(q)
-    #     print(f"回答：{response}")
-    #     print("--- 參考來源 ---")
-    #     for node in response.source_nodes:
-    #         print(f"得分: {node.score:.4f} | 片段: {node.node.get_content()[:50]}...")
 
 
     # =========================
@@ -157,7 +166,7 @@ def run_app():
     print("開始互動查詢，輸入問題即可得到回答。輸入 'exit' 或 'quit' 結束程式。\n")
 
     while True:
-        user_input = input("請輸入問題：").strip()
+        user_input = input("\n請輸入問題 (exit 結束)：").strip()
         if user_input.lower() in ["exit", "quit"]:
             print("結束查詢，再見！")
             break
