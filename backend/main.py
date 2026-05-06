@@ -8,7 +8,13 @@ from core_logic import InterviewAgent
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
 from pydantic import BaseModel
+
+import logging
+# 設定日誌
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("uvicorn.error")
 
 
 load_dotenv("APIs.env")
@@ -24,7 +30,39 @@ cors_origins = [
     if origin.strip()
 ]
 
-app = FastAPI(title="Interview RAG Agent")
+# 定義生命週期管理
+# @asynccontextmanager
+# async def lifespan(app: FastAPI):
+#     # 伺服器啟動時：預先初始化 Agent 並載入模型到記憶體/GPU
+#     print("正在初始化 AI 模型與向量數據庫...")
+#     try:
+#         global agent
+#         agent = InterviewAgent()
+#         print("Agent 準備就緒！")
+#     except Exception as e:
+#         print(f"啟動失敗: {e}")
+    
+#     yield
+#     # 伺服器關閉時：可以釋放資源（如關閉 Redis 連線）
+#     print("正在關閉伺服器...")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global agent
+    logger.info("--- 開始初始化程序 ---")
+    try:
+        # 預先初始化
+        agent = InterviewAgent()
+        logger.info("--- AI Agent 初始化成功 ---")
+    except Exception as e:
+        logger.error(f"!!! 初始化崩潰 !!!: {str(e)}")
+        # 這裡不拋出例外，讓伺服器能回傳錯誤訊息而非直接斷線
+    yield
+    logger.info("--- 伺服器關閉 ---")
+
+# 應用 lifespan
+app = FastAPI(title="Interview RAG Agent", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -80,20 +118,26 @@ async def health():
     return {"status": "ok"}
 
 
+# @app.get("/ready")
+# async def ready():
+#     if agent is not None:
+#         return {"status": "ready", "agent_initialized": True}
+
+#     if index_files_exist():
+#         return {"status": "ready", "agent_initialized": False}
+
+#     return {
+#         "status": "not_ready",
+#         "agent_initialized": False,
+#         "detail": "Missing storage/docstore.json. Run ingestion first.",
+#         "last_error": agent_init_error,
+#     }
+# 修改後的 ready 路由會更即時
 @app.get("/ready")
 async def ready():
     if agent is not None:
         return {"status": "ready", "agent_initialized": True}
-
-    if index_files_exist():
-        return {"status": "ready", "agent_initialized": False}
-
-    return {
-        "status": "not_ready",
-        "agent_initialized": False,
-        "detail": "Missing storage/docstore.json. Run ingestion first.",
-        "last_error": agent_init_error,
-    }
+    return {"status": "initializing", "detail": "模型載入中..."}
 
 
 @app.post("/chat")

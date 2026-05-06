@@ -80,6 +80,8 @@ services:
       USER_PHOTO_PATH: /app/frontend/my_photo.jpg
     ports:
       - "8501:8501"
+    volumes:
+      - ./frontend:/app/frontend   # 掛載本地程式碼
     depends_on:
       - backend
 
